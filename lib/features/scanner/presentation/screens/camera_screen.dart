@@ -1,9 +1,10 @@
 import 'dart:io';
+
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:path_provider/path_provider.dart';
-import 'package:uuid/uuid.dart';
+import 'package:image_picker/image_picker.dart';
 
 import '../../../../presentation/providers/app_providers.dart';
 import '../widgets/camera_controls.dart';
@@ -17,11 +18,21 @@ class CameraScreen extends ConsumerStatefulWidget {
   ConsumerState<CameraScreen> createState() => _CameraScreenState();
 }
 
-class _CameraScreenState extends ConsumerState<CameraScreen> with WidgetsBindingObserver {
+class _CameraScreenState extends ConsumerState<CameraScreen>
+    with WidgetsBindingObserver {
+
+  static const MethodChannel _heicChannel =
+      MethodChannel('com.scanner.doc_scanner/heic');
+
+  final ImagePicker _imagePicker = ImagePicker();
+
   CameraController? _cameraController;
   List<CameraDescription> _cameras = [];
+
   bool _isInitialized = false;
   bool _isTakingPicture = false;
+  bool _isImporting = false;
+
   int _selectedCameraIndex = 0;
   FlashMode _flashMode = FlashMode.off;
 
@@ -41,76 +52,177 @@ class _CameraScreenState extends ConsumerState<CameraScreen> with WidgetsBinding
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (_cameraController == null) return;
-
     if (state == AppLifecycleState.resumed) {
       _initializeCamera();
-    } else if (state == AppLifecycleState.inactive || state == AppLifecycleState.paused) {
+    } else if (
+        state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused
+    ) {
       _cameraController?.dispose();
+      _cameraController = null;
+
+      if (mounted) {
+        setState(() => _isInitialized = false);
+      }
     }
   }
 
   Future<void> _initializeCamera() async {
     try {
       _cameras = await availableCameras();
+
       if (_cameras.isEmpty) {
-        return;
+        throw Exception('No camera available');
       }
 
-      _cameraController = CameraController(
+      final oldController = _cameraController;
+      _cameraController = null;
+      await oldController?.dispose();
+
+      final controller = CameraController(
         _cameras[_selectedCameraIndex],
         ResolutionPreset.high,
         enableAudio: false,
       );
 
-      await _cameraController!.initialize();
-      
-      if (mounted) {
-        setState(() {
-          _isInitialized = true;
-        });
+      await controller.initialize();
+
+      if (!mounted) {
+        await controller.dispose();
+        return;
       }
+
+      _cameraController = controller;
+
+      setState(() {
+        _isInitialized = true;
+      });
+
     } catch (e) {
-      debugPrint('Error initializing camera: $e');
+      debugPrint('Camera initialization failed: $e');
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Camera error: $e')),
+        );
+      }
     }
   }
 
+  Future<void> _openEditor(String imagePath) async {
+    ref.read(scannedImagesProvider.notifier).addImage(imagePath);
+
+    if (!mounted) return;
+
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (context) => EditorScreen(
+          imagePaths: [imagePath],
+        ),
+      ),
+    );
+  }
+
   Future<void> _takePicture() async {
-    if (_cameraController == null || !_cameraController!.value.isInitialized || _isTakingPicture) {
+    final controller = _cameraController;
+
+    if (controller == null ||
+        !controller.value.isInitialized ||
+        _isTakingPicture) {
       return;
     }
 
-    setState(() {
-      _isTakingPicture = true;
-    });
+    setState(() => _isTakingPicture = true);
 
     try {
-      final XFile image = await _cameraController!.takePicture();
-      
-      // Add to scanned images
-      ref.read(scannedImagesProvider.notifier).addImage(image.path);
-      
-      // Navigate to editor screen
+      final image = await controller.takePicture();
+      await _openEditor(image.path);
+
+    } catch (e) {
+      debugPrint('Capture error: $e');
+
       if (mounted) {
-        Navigator.push(
-          context,
-          MaterialPageRoute(
-            builder: (context) => EditorScreen(imagePaths: [image.path]),
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Capture failed: $e')),
+        );
+      }
+
+    } finally {
+      if (mounted) {
+        setState(() => _isTakingPicture = false);
+      }
+    }
+  }
+
+  Future<void> _importFromGallery() async {
+    if (_isImporting) return;
+
+    setState(() => _isImporting = true);
+
+    try {
+      final XFile? selected = await _imagePicker.pickImage(
+        source: ImageSource.gallery,
+        imageQuality: 100,
+        requestFullMetadata: true,
+      );
+
+      if (selected == null) return;
+
+      String imagePath = selected.path;
+
+      final extension = selected.name
+          .split('.')
+          .last
+          .toLowerCase();
+
+      if (extension == 'heic' || extension == 'heif') {
+        final String? convertedPath =
+            await _heicChannel.invokeMethod<String>(
+          'convertHeicToJpeg',
+          {'path': imagePath},
+        );
+
+        if (convertedPath == null || convertedPath.isEmpty) {
+          throw Exception('HEIC conversion returned no file');
+        }
+
+        imagePath = convertedPath;
+      }
+
+      final file = File(imagePath);
+
+      if (!await file.exists()) {
+        throw Exception('Selected image file not found');
+      }
+
+      await _openEditor(imagePath);
+
+    } on PlatformException catch (e) {
+      debugPrint('HEIC conversion error: ${e.message}');
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Image conversion failed: ${e.message}',
+            ),
           ),
         );
       }
+
     } catch (e) {
-      debugPrint('Error taking picture: $e');
+      debugPrint('Gallery import error: $e');
+
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Error capturing image: $e')),
+          SnackBar(content: Text('Import failed: $e')),
         );
       }
+
     } finally {
       if (mounted) {
-        setState(() {
-          _isTakingPicture = false;
-        });
+        setState(() => _isImporting = false);
       }
     }
   }
@@ -118,59 +230,66 @@ class _CameraScreenState extends ConsumerState<CameraScreen> with WidgetsBinding
   Future<void> _switchCamera() async {
     if (_cameras.length < 2) return;
 
-    _cameraController?.dispose();
-    _selectedCameraIndex = (_selectedCameraIndex + 1) % _cameras.length;
+    _selectedCameraIndex =
+        (_selectedCameraIndex + 1) % _cameras.length;
+
+    setState(() => _isInitialized = false);
+
     await _initializeCamera();
   }
 
-  void _toggleFlash() {
-    if (_cameraController == null) return;
+  Future<void> _toggleFlash() async {
+    final controller = _cameraController;
+    if (controller == null) return;
 
-    setState(() {
-      switch (_flashMode) {
-        case FlashMode.off:
-          _flashMode = FlashMode.torch;
-          break;
-        case FlashMode.torch:
-          _flashMode = FlashMode.auto;
-          break;
-        case FlashMode.auto:
-          _flashMode = FlashMode.off;
-          break;
-        case FlashMode.always:
-          _flashMode = FlashMode.off;
-          break;
+    final nextMode = switch (_flashMode) {
+      FlashMode.off => FlashMode.torch,
+      FlashMode.torch => FlashMode.auto,
+      FlashMode.auto => FlashMode.off,
+      FlashMode.always => FlashMode.off,
+    };
+
+    try {
+      await controller.setFlashMode(nextMode);
+
+      if (mounted) {
+        setState(() => _flashMode = nextMode);
       }
-      _cameraController?.setFlashMode(_flashMode);
-    });
+
+    } catch (e) {
+      debugPrint('Flash error: $e');
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     if (!_isInitialized || _cameraController == null) {
       return const Scaffold(
-        body: Center(child: CircularProgressIndicator()),
+        body: Center(
+          child: CircularProgressIndicator(),
+        ),
       );
     }
 
     return Scaffold(
       body: Stack(
         children: [
-          // Camera preview
+
           Positioned.fill(
             child: CameraPreview(_cameraController!),
           ),
-          
-          // Document detection overlay
+
           const DocumentDetectorOverlay(),
-          
-          // Top controls
+
           Positioned(
             top: 0,
             left: 0,
             right: 0,
             child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 40),
+              padding: const EdgeInsets.symmetric(
+                horizontal: 16,
+                vertical: 40,
+              ),
               decoration: BoxDecoration(
                 gradient: LinearGradient(
                   begin: Alignment.topCenter,
@@ -184,12 +303,18 @@ class _CameraScreenState extends ConsumerState<CameraScreen> with WidgetsBinding
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
+
                   IconButton(
-                    icon: const Icon(Icons.close, color: Colors.white),
+                    icon: const Icon(
+                      Icons.close,
+                      color: Colors.white,
+                    ),
                     onPressed: () => Navigator.pop(context),
                   ),
+
                   Row(
                     children: [
+
                       IconButton(
                         icon: Icon(
                           _flashMode == FlashMode.off
@@ -201,24 +326,31 @@ class _CameraScreenState extends ConsumerState<CameraScreen> with WidgetsBinding
                         ),
                         onPressed: _toggleFlash,
                       ),
+
                       IconButton(
-                        icon: const Icon(Icons.flip_camera_ios, color: Colors.white),
+                        icon: const Icon(
+                          Icons.flip_camera_ios,
+                          color: Colors.white,
+                        ),
                         onPressed: _switchCamera,
                       ),
+
                     ],
                   ),
                 ],
               ),
             ),
           ),
-          
-          // Bottom controls
+
           Positioned(
             bottom: 0,
             left: 0,
             right: 0,
             child: Container(
-              padding: const EdgeInsets.symmetric(vertical: 30, horizontal: 16),
+              padding: const EdgeInsets.symmetric(
+                vertical: 30,
+                horizontal: 16,
+              ),
               decoration: BoxDecoration(
                 gradient: LinearGradient(
                   begin: Alignment.bottomCenter,
@@ -231,14 +363,21 @@ class _CameraScreenState extends ConsumerState<CameraScreen> with WidgetsBinding
               ),
               child: CameraControls(
                 onCapture: _takePicture,
-                onGallery: () {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('Gallery import coming soon')),
-                  );
-                },
+                onGallery: _importFromGallery,
               ),
             ),
           ),
+
+          if (_isImporting)
+            Positioned.fill(
+              child: Container(
+                color: Colors.black54,
+                child: const Center(
+                  child: CircularProgressIndicator(),
+                ),
+              ),
+            ),
+
         ],
       ),
     );
