@@ -6,16 +6,18 @@ on:
       - master
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
-    name: Build debug APK
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Java 17
+      - name: Setup Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -27,21 +29,31 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Flutter version
-        run: flutter --version
-
       - name: Install dependencies
         run: flutter pub get
 
       - name: Generate Dart files
         run: dart run build_runner build --delete-conflicting-outputs --build-filter="lib/**"
 
-      - name: Build debug APK
+      - name: Build APK
         run: flutter build apk --debug
 
-      - name: Upload APK
+      - name: Rename APK
+        run: cp build/app/outputs/flutter-apk/app-debug.apk JN-Doc-Scanner.apk
+
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: JN-Doc-Scanner-Debug-APK
-          path: build/app/outputs/flutter-apk/app-debug.apk
-          retention-days: 30
+          name: JN-Doc-Scanner-APK
+          path: JN-Doc-Scanner.apk
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="build-${GITHUB_RUN_NUMBER}"
+          gh release create "$TAG" JN-Doc-Scanner.apk \
+            --title "JN Doc Scanner $TAG" \
+            --notes "Automatic debug APK build from GitHub Actions." \
+            --target "$GITHUB_SHA" \
+            --prerelease
